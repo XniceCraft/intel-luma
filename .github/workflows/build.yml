@@ -1,0 +1,86 @@
+name: Build
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Windows x86
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install llvm-mingw
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-x86_64.zip'
+          $zip = Join-Path $env:RUNNER_TEMP 'llvm-mingw.zip'
+          $dest = Join-Path $env:RUNNER_TEMP 'llvm-mingw'
+          curl.exe -L --fail --retry 3 -o $zip $url
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          $bin = Get-ChildItem $dest -Recurse -Filter 'i686-w64-mingw32-windres.exe' |
+            Select-Object -First 1 -ExpandProperty DirectoryName
+          if (-not $bin) {
+            throw 'i686-w64-mingw32-windres.exe not found in llvm-mingw archive'
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $bin
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-pc-windows-gnullvm
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: i686-pc-windows-gnullvm
+
+      - name: Set build profile
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* || "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            echo "BUILD_PROFILE=release" >> "$GITHUB_ENV"
+            echo "CARGO_PROFILE_FLAG=--release" >> "$GITHUB_ENV"
+          else
+            echo "BUILD_PROFILE=debug" >> "$GITHUB_ENV"
+            echo "CARGO_PROFILE_FLAG=" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build binary
+        run: cargo build ${{ env.CARGO_PROFILE_FLAG }} --locked --target i686-pc-windows-gnullvm
+
+      - name: Run tests
+        run: cargo test --locked --target i686-pc-windows-gnullvm
+
+      - name: Package executable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "target/i686-pc-windows-gnullvm/$env:BUILD_PROFILE/intel-luma.exe" "dist/intel-luma.exe"
+
+      - name: Upload artifact
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: intel-luma-windows-x86
+          path: dist/intel-luma.exe
+          if-no-files-found: error
+
+      - name: Publish release asset
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --title "$tag" --generate-notes || gh release view "$tag" >/dev/null
+          fi
+          gh release upload "$tag" dist/intel-luma.exe --clobber
