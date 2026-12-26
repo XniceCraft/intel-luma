@@ -45,7 +45,7 @@ jobs:
       - name: Set build profile
         shell: bash
         run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* || "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             echo "BUILD_PROFILE=release" >> "$GITHUB_ENV"
             echo "CARGO_PROFILE_FLAG=--release" >> "$GITHUB_ENV"
           else
@@ -60,13 +60,14 @@ jobs:
         run: cargo test --locked --target i686-pc-windows-gnullvm
 
       - name: Package executable
+        if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item "target/i686-pc-windows-gnullvm/$env:BUILD_PROFILE/intel-luma.exe" "dist/intel-luma.exe"
 
       - name: Upload artifact
-        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@v4
         with:
           name: intel-luma-windows-x86
