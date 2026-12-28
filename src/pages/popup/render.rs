@@ -57,6 +57,7 @@ pub struct PopupRenderer {
     shadow_pens: Vec<w::guard::DeleteObjectGuard<w::HPEN>>,
     title_font: w::guard::DeleteObjectGuard<w::HFONT>,
     percent_font: w::guard::DeleteObjectGuard<w::HFONT>,
+    static_output: Vec<u32>,
 }
 
 impl PopupRenderer {
@@ -77,7 +78,7 @@ impl PopupRenderer {
         let knob_pen_width = slider::KNOB_BORDER_WIDTH * scale;
         let sun_pen_width = sun::STROKE_WIDTH * scale;
 
-        Ok(Self {
+        let mut renderer = Self {
             palette,
             popup_alpha,
             output_dib,
@@ -102,37 +103,38 @@ impl PopupRenderer {
             shadow_pens: create_shadow_pens()?,
             title_font: create_font(typography::TITLE_WEIGHT)?,
             percent_font: create_font(typography::PERCENT_WEIGHT)?,
-        })
+            static_output: Vec::new(),
+        };
+        renderer.build_static_output()?;
+        Ok(renderer)
     }
 
     pub fn render(&mut self, percent: u8) -> Result<(), RenderError> {
-        self.shape_dib.pixels_mut().fill(0);
+        self.output_dib
+            .pixels_mut()
+            .copy_from_slice(&self.static_output);
+        let scale = render_tokens::SHAPE_SCALE;
+        let slider_region = slider_dynamic_region();
+        clear_dib_region(&mut self.shape_dib, scale_popup_rect(slider_region, scale));
         {
             let bitmap = self.shape_dib.bitmap();
             let _bitmap_guard = gdi("SelectObject(shape)", self.dc.SelectObject(&bitmap))?;
-            self.draw_base(percent)?;
+            self.draw_dynamic_base(percent, slider_region)?;
             gdi("GdiFlush(shape)", w::GdiFlush())?;
         }
-        self.downscale_base()?;
+        self.downscale_region(slider_region)?;
 
-        self.shape_dib.pixels_mut().fill(0);
+        let shadow_bounds = shadow_region(percent);
+        clear_dib_region(&mut self.shape_dib, scale_popup_rect(shadow_bounds, scale));
         {
             let bitmap = self.shape_dib.bitmap();
             let _bitmap_guard = gdi("SelectObject(shape)", self.dc.SelectObject(&bitmap))?;
             self.draw_shadow(percent)?;
             gdi("GdiFlush(shape)", w::GdiFlush())?;
         }
-        self.composite_shadow(percent);
+        self.composite_shadow(percent, shadow_bounds);
 
-        let text_color = self.palette.text;
         let secondary_color = self.palette.secondary;
-        self.render_text(
-            title::TEXT,
-            popup_layout::title_rect(),
-            true,
-            co::DT::LEFT,
-            text_color,
-        )?;
         let percent_text = format!("{percent} %");
         self.render_text(
             &percent_text,
@@ -141,6 +143,28 @@ impl PopupRenderer {
             co::DT::RIGHT,
             secondary_color,
         )?;
+        Ok(())
+    }
+
+    fn build_static_output(&mut self) -> Result<(), RenderError> {
+        self.shape_dib.pixels_mut().fill(0);
+        {
+            let bitmap = self.shape_dib.bitmap();
+            let _bitmap_guard = gdi("SelectObject(shape)", self.dc.SelectObject(&bitmap))?;
+            self.draw_static_base()?;
+            gdi("GdiFlush(shape)", w::GdiFlush())?;
+        }
+        self.downscale_region(full_region())?;
+
+        let text_color = self.palette.text;
+        self.render_text(
+            title::TEXT,
+            popup_layout::title_rect(),
+            true,
+            co::DT::LEFT,
+            text_color,
+        )?;
+        self.static_output = self.output_dib.pixels_mut().to_vec();
         Ok(())
     }
 
@@ -156,7 +180,7 @@ impl PopupRenderer {
         self.output_dib.height()
     }
 
-    fn draw_base(&self, percent: u8) -> Result<(), RenderError> {
+    fn draw_static_base(&self) -> Result<(), RenderError> {
         let scale = render_tokens::SHAPE_SCALE;
         let shape_width = popup::WIDTH * scale;
         let shape_height = popup::HEIGHT * scale;
@@ -166,10 +190,7 @@ impl PopupRenderer {
             right: shape_width,
             bottom: shape_height,
         };
-        gdi(
-            "FillRect(background)",
-            self.dc.FillRect(background_bounds, &self.background_brush),
-        )?;
+        self.fill_background(background_bounds)?;
 
         let border_inset = popup::BORDER_WIDTH * scale / 2;
         let border_bounds = w::RECT {
@@ -195,47 +216,7 @@ impl PopupRenderer {
             )?;
         }
 
-        let track_corner = slider::TRACK_RADIUS * scale * 2;
-        let track_sz = w::SIZE::with(track_corner, track_corner);
-        let track = scaled_rect(popup_layout::track_rect(), scale);
-        {
-            let _pen_guard = gdi(
-                "SelectObject(null pen)",
-                self.dc.SelectObject(&self.null_pen),
-            )?;
-            let _brush = gdi(
-                "SelectObject(track brush)",
-                self.dc.SelectObject(&*self.track_brush),
-            )?;
-            gdi("RoundRect(track)", self.dc.RoundRect(track, track_sz))?;
-        }
-
-        let fill_bounds = scaled_rect(popup_layout::fill_rect(percent), scale);
-        {
-            let _pen_guard = gdi(
-                "SelectObject(null pen)",
-                self.dc.SelectObject(&self.null_pen),
-            )?;
-            let _brush = gdi(
-                "SelectObject(fill brush)",
-                self.dc.SelectObject(&*self.fill_brush),
-            )?;
-            gdi("RoundRect(fill)", self.dc.RoundRect(fill_bounds, track_sz))?;
-        }
-
-        let knob = scaled_rect(popup_layout::knob_rect(percent), scale);
-        {
-            let _pen = gdi(
-                "SelectObject(knob pen)",
-                self.dc.SelectObject(&*self.knob_pen),
-            )?;
-            let _brush = gdi(
-                "SelectObject(knob brush)",
-                self.dc.SelectObject(&*self.knob_brush),
-            )?;
-            gdi("Ellipse(knob)", self.dc.Ellipse(knob))?;
-        }
-
+        self.draw_track()?;
         self.draw_sun(
             popup_layout::left_sun_rect(),
             sun::SMALL_SIZE,
@@ -246,6 +227,66 @@ impl PopupRenderer {
             sun::LARGE_SIZE,
             sun::LARGE_RING_SIZE,
         )
+    }
+
+    fn draw_dynamic_base(&self, percent: u8, region: Rect) -> Result<(), RenderError> {
+        let scale = render_tokens::SHAPE_SCALE;
+        self.fill_background(scaled_rect(region, scale))?;
+        self.draw_track()?;
+        self.draw_fill(percent)?;
+        self.draw_knob(percent)
+    }
+
+    fn fill_background(&self, bounds: w::RECT) -> Result<(), RenderError> {
+        gdi(
+            "FillRect(background)",
+            self.dc.FillRect(bounds, &self.background_brush),
+        )
+    }
+
+    fn draw_track(&self) -> Result<(), RenderError> {
+        let track = scaled_rect(popup_layout::track_rect(), render_tokens::SHAPE_SCALE);
+        let _pen_guard = gdi(
+            "SelectObject(null pen)",
+            self.dc.SelectObject(&self.null_pen),
+        )?;
+        let _brush = gdi(
+            "SelectObject(track brush)",
+            self.dc.SelectObject(&*self.track_brush),
+        )?;
+        gdi(
+            "RoundRect(track)",
+            self.dc.RoundRect(track, track_corner_size()),
+        )
+    }
+
+    fn draw_fill(&self, percent: u8) -> Result<(), RenderError> {
+        let fill_bounds = scaled_rect(popup_layout::fill_rect(percent), render_tokens::SHAPE_SCALE);
+        let _pen_guard = gdi(
+            "SelectObject(null pen)",
+            self.dc.SelectObject(&self.null_pen),
+        )?;
+        let _brush = gdi(
+            "SelectObject(fill brush)",
+            self.dc.SelectObject(&*self.fill_brush),
+        )?;
+        gdi(
+            "RoundRect(fill)",
+            self.dc.RoundRect(fill_bounds, track_corner_size()),
+        )
+    }
+
+    fn draw_knob(&self, percent: u8) -> Result<(), RenderError> {
+        let knob = scaled_rect(popup_layout::knob_rect(percent), render_tokens::SHAPE_SCALE);
+        let _pen = gdi(
+            "SelectObject(knob pen)",
+            self.dc.SelectObject(&*self.knob_pen),
+        )?;
+        let _brush = gdi(
+            "SelectObject(knob brush)",
+            self.dc.SelectObject(&*self.knob_brush),
+        )?;
+        gdi("Ellipse(knob)", self.dc.Ellipse(knob))
     }
 
     fn draw_sun(&self, rect: Rect, size: i32, ring_size: i32) -> Result<(), RenderError> {
@@ -322,49 +363,59 @@ impl PopupRenderer {
         Ok(())
     }
 
-    fn downscale_base(&mut self) -> Result<(), RenderError> {
+    fn downscale_region(&mut self, region: Rect) -> Result<(), RenderError> {
         let scale_i32 = render_tokens::SHAPE_SCALE;
         let scale = usize::try_from(scale_i32).map_err(|_| RenderError::InvalidDimension {
             name: "shape scale",
             value: scale_i32,
         })?;
         let output_width = usize::try_from(self.output_dib.width()).unwrap_or(0);
+        let output_height = usize::try_from(self.output_dib.height()).unwrap_or(0);
         let shape_width = usize::try_from(self.shape_dib.width()).unwrap_or(0);
+        let left = usize::try_from(region.left.max(0))
+            .unwrap_or(0)
+            .min(output_width);
+        let top = usize::try_from(region.top.max(0))
+            .unwrap_or(0)
+            .min(output_height);
+        let right = usize::try_from(region.right.max(0))
+            .unwrap_or(0)
+            .clamp(left, output_width);
+        let bottom = usize::try_from(region.bottom.max(0))
+            .unwrap_or(0)
+            .clamp(top, output_height);
         let shape_pixels = self.shape_dib.pixels_mut();
         let output = self.output_dib.pixels_mut();
         let alpha = &self.popup_alpha;
-        for (y_usize, (output_row, alpha_row)) in output
-            .chunks_exact_mut(output_width)
-            .zip(alpha.chunks_exact(output_width))
-            .enumerate()
-        {
-            for (x_usize, dst) in output_row.iter_mut().enumerate() {
+        for y_usize in top..bottom {
+            let row_start = y_usize * output_width;
+            let start = row_start + left;
+            let end = row_start + right;
+            let (Some(output_row), Some(alpha_row)) =
+                (output.get_mut(start..end), alpha.get(start..end))
+            else {
+                continue;
+            };
+            for (offset, (dst, alpha)) in output_row.iter_mut().zip(alpha_row).enumerate() {
+                let x_usize = left + offset;
                 let rgb = average_block(shape_pixels, shape_width, x_usize, y_usize, scale);
-                let alpha = alpha_row.get(x_usize).copied().unwrap_or(0);
-                *dst = premultiplied_pixel(rgb, alpha);
+                *dst = premultiplied_pixel(rgb, *alpha);
             }
         }
         Ok(())
     }
 
-    fn composite_shadow(&mut self, percent: u8) {
+    fn composite_shadow(&mut self, percent: u8, region: Rect) {
         let scale_i32 = render_tokens::SHAPE_SCALE;
         let scale = usize::try_from(scale_i32).unwrap_or(1);
-        let width = popup::WIDTH;
-        let height = popup::HEIGHT;
         let output_width = usize::try_from(self.output_dib.width()).unwrap_or(0);
         let shape_width = usize::try_from(self.shape_dib.width()).unwrap_or(0);
         let knob = popup_layout::knob_rect(percent);
         let shadow_color = slider::SHADOW_COLOR;
         let shape_pixels = self.shape_dib.pixels_mut();
         let output = self.output_dib.pixels_mut();
-        let pad = slider::SHADOW_RINGS + 2;
-        let left = (knob.left - pad).clamp(0, width);
-        let top = (knob.top - pad + slider::SHADOW_OFFSET_Y).clamp(0, height);
-        let right = (knob.right + pad).clamp(0, width);
-        let bottom = (knob.bottom + pad + slider::SHADOW_OFFSET_Y).clamp(0, height);
-        for y in top..bottom {
-            for x in left..right {
+        for y in region.top..region.bottom {
+            for x in region.left..region.right {
                 let x_usize = usize::try_from(x).unwrap_or(0);
                 let y_usize = usize::try_from(y).unwrap_or(0);
                 let alpha = average_block(shape_pixels, shape_width, x_usize, y_usize, scale).r;
@@ -391,7 +442,7 @@ impl PopupRenderer {
         align: co::DT,
         color: Rgb,
     ) -> Result<(), RenderError> {
-        self.mask_dib.pixels_mut().fill(0);
+        clear_dib_region(&mut self.mask_dib, rect);
         {
             let bitmap = self.mask_dib.bitmap();
             let _bitmap_guard = gdi("SelectObject(mask)", self.dc.SelectObject(&bitmap))?;
@@ -445,6 +496,76 @@ impl PopupRenderer {
             }
         }
         Ok(())
+    }
+}
+
+fn full_region() -> Rect {
+    Rect {
+        left: 0,
+        top: 0,
+        right: popup::WIDTH,
+        bottom: popup::HEIGHT,
+    }
+}
+
+fn slider_dynamic_region() -> Rect {
+    let top = slider::CENTER_Y - slider::KNOB_SIZE / 2;
+    Rect {
+        left: slider::TRACK_LEFT,
+        top,
+        right: slider::TRACK_RIGHT,
+        bottom: top + slider::KNOB_SIZE,
+    }
+}
+
+fn shadow_region(percent: u8) -> Rect {
+    let knob = popup_layout::knob_rect(percent);
+    let pad = slider::SHADOW_RINGS + 2;
+    Rect {
+        left: (knob.left - pad).clamp(0, popup::WIDTH),
+        top: (knob.top - pad + slider::SHADOW_OFFSET_Y).clamp(0, popup::HEIGHT),
+        right: (knob.right + pad).clamp(0, popup::WIDTH),
+        bottom: (knob.bottom + pad + slider::SHADOW_OFFSET_Y).clamp(0, popup::HEIGHT),
+    }
+}
+
+fn track_corner_size() -> w::SIZE {
+    let corner = slider::TRACK_RADIUS * render_tokens::SHAPE_SCALE * 2;
+    w::SIZE::with(corner, corner)
+}
+
+fn scale_popup_rect(rect: Rect, scale: i32) -> Rect {
+    Rect {
+        left: rect.left * scale,
+        top: rect.top * scale,
+        right: rect.right * scale,
+        bottom: rect.bottom * scale,
+    }
+}
+
+fn clear_dib_region(dib: &mut DibSection, region: Rect) {
+    let width = usize::try_from(dib.width()).unwrap_or(0);
+    let height = usize::try_from(dib.height()).unwrap_or(0);
+    if width == 0 || height == 0 {
+        return;
+    }
+    let left = usize::try_from(region.left.max(0)).unwrap_or(0).min(width);
+    let top = usize::try_from(region.top.max(0)).unwrap_or(0).min(height);
+    let right = usize::try_from(region.right.max(0))
+        .unwrap_or(0)
+        .clamp(left, width);
+    let bottom = usize::try_from(region.bottom.max(0))
+        .unwrap_or(0)
+        .clamp(top, height);
+    for row in dib
+        .pixels_mut()
+        .chunks_exact_mut(width)
+        .skip(top)
+        .take(bottom - top)
+    {
+        if let Some(slice) = row.get_mut(left..right) {
+            slice.fill(0);
+        }
     }
 }
 
@@ -735,6 +856,7 @@ fn ellipse_alpha(x: i32, y: i32, rect: Rect, samples: i32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::tokens::{SLIDER_MAX, SLIDER_MIN};
 
     #[test]
     fn premultiplies_bgra_channels_by_alpha() {
@@ -892,6 +1014,30 @@ mod tests {
         };
         assert_eq!(ellipse_alpha(20, 20, rect, 4), 255);
         assert_eq!(ellipse_alpha(10, 10, rect, 4), 0);
+    }
+
+    #[test]
+    fn dynamic_region_covers_full_knob_travel() {
+        let region = slider_dynamic_region();
+        for value in [SLIDER_MIN, SLIDER_MAX] {
+            let knob = popup_layout::knob_rect(value);
+            assert!(knob.left >= region.left);
+            assert!(knob.right <= region.right);
+            assert!(knob.top >= region.top);
+            assert!(knob.bottom <= region.bottom);
+        }
+    }
+
+    #[test]
+    fn shadow_region_contains_knob_and_offset() {
+        for value in [SLIDER_MIN, 50, SLIDER_MAX] {
+            let region = shadow_region(value);
+            let knob = popup_layout::knob_rect(value);
+            assert!(region.left <= knob.left - slider::SHADOW_RINGS);
+            assert!(region.right >= knob.right + slider::SHADOW_RINGS);
+            assert!(region.top <= knob.top - slider::SHADOW_RINGS + slider::SHADOW_OFFSET_Y);
+            assert!(region.bottom >= knob.bottom + slider::SHADOW_RINGS + slider::SHADOW_OFFSET_Y);
+        }
     }
 
     #[test]

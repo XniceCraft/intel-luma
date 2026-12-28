@@ -28,7 +28,13 @@ pub const CONSOLE_DISPLAY_STATE_GUID: w::GUID =
 
 static NEXT_SUBCLASS_ID: AtomicUsize = AtomicUsize::new(1);
 
-type MouseHookCallback = Rc<dyn Fn(i32, i32)>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseHookEvent {
+    ButtonDown { x: i32, y: i32 },
+    Wheel { delta: i32 },
+}
+
+type MouseHookCallback = Rc<dyn Fn(MouseHookEvent) -> bool>;
 
 thread_local! {
     static MOUSE_HOOK_CALLBACK: RefCell<Option<MouseHookCallback>> = const { RefCell::new(None) };
@@ -45,6 +51,9 @@ unsafe extern "system" {
 
     #[link_name = "UnregisterPowerSettingNotification"]
     fn unregister_power_setting_notification(handle: *mut c_void) -> i32;
+
+    #[link_name = "SetCursor"]
+    fn set_cursor_raw(cursor: *mut c_void) -> *mut c_void;
 }
 
 #[link(name = "gdi32")]
@@ -95,7 +104,7 @@ pub enum Win32Error {
         #[source]
         source: co::ERROR,
     },
-    #[error("failed to load arrow cursor")]
+    #[error("failed to load system cursor")]
     LoadCursor {
         #[source]
         source: co::ERROR,
@@ -136,6 +145,19 @@ pub enum Win32Error {
 
 const POPUP_WINDOW_CLASS: &str = "IntelLumaPopupWindow";
 
+pub fn load_stock_cursor(idc: co::IDC) -> Result<w::HCURSOR, Win32Error> {
+    // Shared system cursor: leak the guard so DestroyCursor never runs.
+    let mut cursor = w::HINSTANCE::NULL
+        .LoadCursor(w::IdIdcStr::Idc(idc))
+        .map_err(|source| Win32Error::LoadCursor { source })?;
+    Ok(cursor.leak())
+}
+
+pub fn set_cursor(cursor: &w::HCURSOR) {
+    // SAFETY: cursor is a live stock cursor handle and SetCursor only reads it.
+    let _ = unsafe { set_cursor_raw(cursor.ptr()) };
+}
+
 pub fn work_area() -> Result<w::RECT, Win32Error> {
     let mut rect = w::RECT::default();
     // SAFETY: SPI_GETWORKAREA writes a RECT to the provided pointer.
@@ -171,17 +193,13 @@ impl OwnedWindow {
     ) -> Result<Self, Win32Error> {
         let hinst = w::HINSTANCE::GetModuleHandle(None)
             .map_err(|source| Win32Error::ModuleHandle { source })?;
-        let mut cursor = w::HINSTANCE::NULL
-            .LoadCursor(w::IdIdcStr::Idc(co::IDC::ARROW))
-            .map_err(|source| Win32Error::LoadCursor { source })?;
         let mut class_name = w::WString::from_str(POPUP_WINDOW_CLASS);
         let mut wcx = w::WNDCLASSEX::default();
         wcx.style = co::CS::DBLCLKS;
         wcx.lpfnWndProc = Some(popup_window_proc);
         // SAFETY: copies the borrowed module handle into the class descriptor.
         wcx.hInstance = unsafe { hinst.raw_copy() };
-        // Shared system cursor: leak the guard so DestroyCursor never runs.
-        wcx.hCursor = cursor.leak();
+        wcx.hCursor = load_stock_cursor(co::IDC::ARROW)?;
         wcx.set_lpszClassName(Some(&mut class_name));
         match unsafe { w::RegisterClassEx(&wcx) } {
             Ok(_) | Err(co::ERROR::CLASS_ALREADY_EXISTS) => {}
@@ -395,7 +413,7 @@ impl Drop for WindowSubclass {
 #[repr(C)]
 struct MsllHookStruct {
     point: w::POINT,
-    _mouse_data: u32,
+    mouse_data: u32,
     _flags: u32,
     _time: u32,
     _extra_info: usize,
@@ -407,7 +425,7 @@ pub struct MouseHook {
 }
 
 impl MouseHook {
-    pub fn new(callback: impl Fn(i32, i32) + 'static) -> Result<Self, Win32Error> {
+    pub fn new(callback: impl Fn(MouseHookEvent) -> bool + 'static) -> Result<Self, Win32Error> {
         let callback: MouseHookCallback = Rc::new(callback);
         let already_installed = MOUSE_HOOK_CALLBACK.with(|slot| {
             let mut slot = slot.borrow_mut();
@@ -441,14 +459,18 @@ impl MouseHook {
     }
 
     extern "system" fn hook_proc(code: i32, wparam: usize, lparam: isize) -> isize {
-        if code >= 0 && is_button_down_message(wparam) && lparam != 0 {
+        if code >= 0 && lparam != 0 {
             let callback = MOUSE_HOOK_CALLBACK.with(|slot| slot.borrow().clone());
             if let Some(callback) = callback {
                 // SAFETY: for a low-level mouse hook message, lparam points to a valid MSLLHOOKSTRUCT.
-                let point = unsafe { (*(lparam as *const MsllHookStruct)).point };
-                let result = catch_unwind(AssertUnwindSafe(|| callback(point.x, point.y)));
-                if result.is_err() {
-                    tracing::error!("mouse hook callback panicked");
+                let data = unsafe { &*(lparam as *const MsllHookStruct) };
+                if let Some(event) = mouse_hook_event(wparam, data) {
+                    let result = catch_unwind(AssertUnwindSafe(|| callback(event)));
+                    match result {
+                        Ok(true) => return 1,
+                        Ok(false) => {}
+                        Err(_) => tracing::error!("mouse hook callback panicked"),
+                    }
                 }
             }
         }
@@ -465,11 +487,20 @@ impl Drop for MouseHook {
     }
 }
 
-fn is_button_down_message(wparam: usize) -> bool {
-    let Ok(message) = u32::try_from(wparam) else {
-        return false;
-    };
-    message == co::WM::LBUTTONDOWN.raw() || message == co::WM::RBUTTONDOWN.raw()
+fn mouse_hook_event(wparam: usize, data: &MsllHookStruct) -> Option<MouseHookEvent> {
+    let message = u32::try_from(wparam).ok()?;
+    if message == co::WM::LBUTTONDOWN.raw() || message == co::WM::RBUTTONDOWN.raw() {
+        return Some(MouseHookEvent::ButtonDown {
+            x: data.point.x,
+            y: data.point.y,
+        });
+    }
+    if message == co::WM::MOUSEWHEEL.raw() {
+        let bytes = data.mouse_data.to_le_bytes();
+        let delta = i32::from(i16::from_le_bytes([bytes[2], bytes[3]]));
+        return Some(MouseHookEvent::Wheel { delta });
+    }
+    None
 }
 
 fn clear_mouse_hook_callback() {
@@ -643,14 +674,37 @@ mod tests {
     }
 
     #[test]
-    fn identifies_left_and_right_button_down_messages() {
+    fn identifies_button_down_and_wheel_events() {
         let left = usize::try_from(co::WM::LBUTTONDOWN.raw()).unwrap();
         let right = usize::try_from(co::WM::RBUTTONDOWN.raw()).unwrap();
+        let wheel = usize::try_from(co::WM::MOUSEWHEEL.raw()).unwrap();
         let move_msg = usize::try_from(co::WM::MOUSEMOVE.raw()).unwrap();
+        let mut data = MsllHookStruct {
+            point: w::POINT::with(12, 34),
+            mouse_data: u32::from_le_bytes([0, 0, 0x78, 0]),
+            _flags: 0,
+            _time: 0,
+            _extra_info: 0,
+        };
 
-        assert!(is_button_down_message(left));
-        assert!(is_button_down_message(right));
-        assert!(!is_button_down_message(move_msg));
+        assert_eq!(
+            mouse_hook_event(left, &data),
+            Some(MouseHookEvent::ButtonDown { x: 12, y: 34 })
+        );
+        assert_eq!(
+            mouse_hook_event(right, &data),
+            Some(MouseHookEvent::ButtonDown { x: 12, y: 34 })
+        );
+        assert_eq!(
+            mouse_hook_event(wheel, &data),
+            Some(MouseHookEvent::Wheel { delta: 120 })
+        );
+        assert_eq!(mouse_hook_event(move_msg, &data), None);
+        data.mouse_data = u32::from_le_bytes([0, 0, 0x88, 0xFF]);
+        assert_eq!(
+            mouse_hook_event(wheel, &data),
+            Some(MouseHookEvent::Wheel { delta: -120 })
+        );
     }
 
     #[test]

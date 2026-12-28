@@ -5,7 +5,6 @@ pub mod popup {
     pub const PADDING_SIDE: i32 = 18;
     pub const CORNER_RADIUS: i32 = 12;
     pub const BORDER_WIDTH: i32 = 1;
-    pub const MARGIN: i32 = 16;
 }
 
 pub mod render {

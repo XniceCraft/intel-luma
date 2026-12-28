@@ -1,7 +1,6 @@
 use std::{
     cell::RefCell,
     rc::{Rc, Weak},
-    time::{Duration, Instant},
 };
 
 use thiserror::Error;
@@ -10,7 +9,7 @@ use winsafe::{self as w, co, prelude::*};
 use self::render::{PopupRenderer, RenderError};
 use crate::{
     lib::popup_layout,
-    services::win32::{self, MouseHook, OwnedWindow, WindowSubclass},
+    services::win32::{self, MouseHook, MouseHookEvent, OwnedWindow, WindowSubclass},
     theme::tokens::{SLIDER_MAX, SLIDER_MIN, ThemeMode, popup as popup_tokens},
 };
 
@@ -19,7 +18,10 @@ pub mod render;
 
 const THEME_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
 const THEME_VALUE: &str = "AppsUseLightTheme";
-const DRAG_RENDER_INTERVAL: Duration = Duration::from_millis(16);
+const DRAG_TIMER_ID: usize = 1;
+const DRAG_RENDER_MS: u32 = 16;
+const MOUSE_WHEEL_DELTA: i32 = 120;
+const SCROLL_STEP: i32 = 5;
 
 #[derive(Debug, Error)]
 pub enum PopupError {
@@ -40,6 +42,11 @@ pub enum PopupError {
     },
     #[error("popup window event hook failed")]
     Subclass {
+        #[source]
+        source: win32::Win32Error,
+    },
+    #[error("popup cursor load failed")]
+    Cursor {
         #[source]
         source: win32::Win32Error,
     },
@@ -68,13 +75,18 @@ struct PendingUpdate {
     source_dc: Rc<w::guard::DeleteDCGuard>,
 }
 
+struct DragSession {
+    dirty: bool,
+    timer_active: bool,
+}
+
 struct PopupState {
     renderer: PopupRenderer,
     source_dc: Rc<w::guard::DeleteDCGuard>,
     percent: u8,
-    dragging: bool,
+    wheel_remainder: i32,
+    drag: Option<DragSession>,
     hiding: bool,
-    last_drag_render: Option<Instant>,
     capture: Option<w::guard::ReleaseCaptureGuard>,
     on_change: Rc<dyn Fn(u8)>,
 }
@@ -123,9 +135,9 @@ impl Popup {
             renderer,
             source_dc: Rc::new(source_dc),
             percent,
-            dragging: false,
+            wheel_remainder: 0,
+            drag: None,
             hiding: false,
-            last_drag_render: None,
             capture: None,
             on_change,
         }));
@@ -136,17 +148,30 @@ impl Popup {
         };
         present_pending(&window, &pending)?;
 
+        let hand_cursor = win32::load_stock_cursor(co::IDC::HAND)
+            .map_err(|source| PopupError::Cursor { source })?;
         let subclass_state = Rc::downgrade(&state);
         let subclass_window = window.clone();
         let subclass = WindowSubclass::new(window.hwnd(), move |msg, wparam, lparam| {
-            handle_window_message(msg, wparam, lparam, &subclass_state, &subclass_window)
+            handle_window_message(
+                msg,
+                wparam,
+                lparam,
+                &subclass_state,
+                &subclass_window,
+                &hand_cursor,
+            )
         })
         .map_err(|source| PopupError::Subclass { source })?;
 
         let hook_state = Rc::downgrade(&state);
         let hook_window = window.clone();
-        let mouse_hook = MouseHook::new(move |x, y| {
-            handle_outside_click(&hook_state, &hook_window, x, y);
+        let mouse_hook = MouseHook::new(move |event| match event {
+            MouseHookEvent::ButtonDown { x, y } => {
+                handle_outside_click(&hook_state, &hook_window, x, y);
+                false
+            }
+            MouseHookEvent::Wheel { delta } => handle_mouse_wheel(&hook_state, &hook_window, delta),
         })
         .map_err(|source| PopupError::MouseHook { source })?;
 
@@ -222,8 +247,8 @@ fn window_position() -> Result<w::POINT, PopupError> {
 
 fn bottom_right_position(area: w::RECT) -> w::POINT {
     w::POINT::with(
-        area.right - popup_tokens::WIDTH - popup_tokens::MARGIN,
-        area.bottom - popup_tokens::HEIGHT - popup_tokens::MARGIN,
+        area.right - popup_tokens::WIDTH,
+        area.bottom - popup_tokens::HEIGHT,
     )
 }
 
@@ -293,26 +318,37 @@ fn render_and_present(state: &Rc<RefCell<PopupState>>, window: &OwnedWindow) {
     finish_render(result, window);
 }
 
-fn cancel_drag(state: &Rc<RefCell<PopupState>>) {
-    let capture = {
-        let mut state = state.borrow_mut();
-        state.dragging = false;
-        state.last_drag_render = None;
-        state.capture.take()
+fn stop_drag_timer(window: &OwnedWindow) {
+    if let Err(error) = window.hwnd().KillTimer(DRAG_TIMER_ID) {
+        tracing::error!(%error, "failed to stop drag timer");
+    }
+}
+
+fn cancel_drag(state: &Rc<RefCell<PopupState>>, window: &OwnedWindow) {
+    let (capture, timer_active) = {
+        let mut inner = state.borrow_mut();
+        let timer_active = inner.drag.take().is_some_and(|drag| drag.timer_active);
+        (inner.capture.take(), timer_active)
     };
+    if timer_active {
+        stop_drag_timer(window);
+    }
     drop(capture);
 }
 
 fn hide_popup(state: &Rc<RefCell<PopupState>>, window: &OwnedWindow) {
-    let (should_hide, capture) = {
+    let (should_hide, capture, timer_active) = {
         let mut inner = state.borrow_mut();
-        inner.dragging = false;
-        inner.last_drag_render = None;
+        inner.wheel_remainder = 0;
+        let timer_active = inner.drag.take().is_some_and(|drag| drag.timer_active);
         let capture = inner.capture.take();
         let should_hide = !inner.hiding;
         inner.hiding = should_hide;
-        (should_hide, capture)
+        (should_hide, capture, timer_active)
     };
+    if timer_active {
+        stop_drag_timer(window);
+    }
     drop(capture);
     if should_hide {
         if window.hwnd().IsWindowVisible() {
@@ -357,12 +393,62 @@ fn handle_outside_click(state: &Weak<RefCell<PopupState>>, window: &OwnedWindow,
     }
 }
 
+fn wheel_steps(remainder: &mut i32, delta: i32) -> i32 {
+    let total = *remainder + delta;
+    let steps = total / MOUSE_WHEEL_DELTA;
+    *remainder = total % MOUSE_WHEEL_DELTA;
+    steps
+}
+
+fn scrolled_percent(percent: u8, steps: i32) -> u8 {
+    let next = i32::from(percent) + steps * SCROLL_STEP;
+    let clamped = next.clamp(i32::from(SLIDER_MIN), i32::from(SLIDER_MAX));
+    u8::try_from(clamped).unwrap_or(percent)
+}
+
+fn handle_mouse_wheel(state: &Weak<RefCell<PopupState>>, window: &OwnedWindow, delta: i32) -> bool {
+    if !window.hwnd().IsWindowVisible() || delta == 0 {
+        return false;
+    }
+    let Some(state) = state.upgrade() else {
+        return false;
+    };
+    let (result, callback, percent) = {
+        let mut inner = state.borrow_mut();
+        let steps = wheel_steps(&mut inner.wheel_remainder, delta);
+        if steps == 0 {
+            return true;
+        }
+        let next = scrolled_percent(inner.percent, steps);
+        if next == inner.percent {
+            return true;
+        }
+        inner.percent = next;
+        let callback = Rc::clone(&inner.on_change);
+        let dragging = inner.drag.is_some();
+        if dragging {
+            if let Some(drag) = inner.drag.as_mut() {
+                drag.dirty = true;
+            }
+            (None, callback, next)
+        } else {
+            (Some(inner.render_current()), callback, next)
+        }
+    };
+    if let Some(result) = result {
+        finish_render(result, window);
+    }
+    callback(percent);
+    true
+}
+
 fn handle_window_message(
     msg: co::WM,
     wparam: usize,
     lparam: isize,
     state: &Weak<RefCell<PopupState>>,
     window: &OwnedWindow,
+    hand_cursor: &w::HCURSOR,
 ) -> Option<isize> {
     match msg {
         co::WM::ACTIVATE => {
@@ -380,7 +466,16 @@ fn handle_window_message(
         }
         co::WM::DESTROY | co::WM::CAPTURECHANGED => {
             if let Some(state) = state.upgrade() {
-                cancel_drag(&state);
+                cancel_drag(&state, window);
+            }
+            Some(0)
+        }
+        co::WM::TIMER => {
+            if wparam != DRAG_TIMER_ID {
+                return None;
+            }
+            if let Some(state) = state.upgrade() {
+                handle_drag_timer(&state, window);
             }
             Some(0)
         }
@@ -394,7 +489,7 @@ fn handle_window_message(
         co::WM::MOUSEMOVE => {
             let (x, y) = client_point(lparam_u32(lparam));
             if let Some(state) = state.upgrade() {
-                handle_mouse_move(&state, window, x, y);
+                handle_mouse_move(&state, x, y);
             }
             Some(0)
         }
@@ -405,12 +500,48 @@ fn handle_window_message(
             }
             Some(0)
         }
+        co::WM::SETCURSOR => state
+            .upgrade()
+            .and_then(|state| handle_set_cursor(&state, window, lparam, hand_cursor)),
         _ => None,
     }
 }
 
-fn is_drag_render_due(last_render: Option<Instant>, now: Instant) -> bool {
-    last_render.is_none_or(|last| now.saturating_duration_since(last) >= DRAG_RENDER_INTERVAL)
+fn handle_set_cursor(
+    state: &Rc<RefCell<PopupState>>,
+    window: &OwnedWindow,
+    lparam: isize,
+    hand_cursor: &w::HCURSOR,
+) -> Option<isize> {
+    if lparam_u32(lparam) & 0xFFFF != u32::from(co::HT::CLIENT.raw()) {
+        return None;
+    }
+    let screen = w::GetCursorPos().ok()?;
+    let client = window.hwnd().ScreenToClient(screen).ok()?;
+    let percent = state.borrow().percent;
+    if !popup_layout::is_in_knob(client.x, client.y, percent) {
+        return None;
+    }
+    win32::set_cursor(hand_cursor);
+    Some(1)
+}
+
+fn handle_drag_timer(state: &Rc<RefCell<PopupState>>, window: &OwnedWindow) {
+    let result = {
+        let mut inner = state.borrow_mut();
+        let should_render = match inner.drag.as_mut() {
+            Some(drag) if drag.dirty => {
+                drag.dirty = false;
+                true
+            }
+            _ => false,
+        };
+        if !should_render {
+            return;
+        }
+        inner.render_current()
+    };
+    finish_render(result, window);
 }
 
 fn handle_lbutton_down(state: &Rc<RefCell<PopupState>>, window: &OwnedWindow, x: i32, y: i32) {
@@ -419,9 +550,11 @@ fn handle_lbutton_down(state: &Rc<RefCell<PopupState>>, window: &OwnedWindow, x:
     }
     let result = {
         let mut inner = state.borrow_mut();
-        inner.dragging = true;
+        inner.drag = Some(DragSession {
+            dirty: false,
+            timer_active: false,
+        });
         inner.percent = popup_layout::percent_from_x(x);
-        inner.last_drag_render = Some(Instant::now());
         inner.render_current()
     };
     finish_render(result, window);
@@ -431,44 +564,47 @@ fn handle_lbutton_down(state: &Rc<RefCell<PopupState>>, window: &OwnedWindow, x:
         inner.capture.replace(capture)
     };
     drop(previous);
+    match window.hwnd().SetTimer(DRAG_TIMER_ID, DRAG_RENDER_MS, None) {
+        Ok(_) => {
+            if let Some(drag) = state.borrow_mut().drag.as_mut() {
+                drag.timer_active = true;
+            }
+        }
+        Err(error) => tracing::error!(%error, "failed to start drag timer"),
+    }
 }
 
-fn handle_mouse_move(state: &Rc<RefCell<PopupState>>, window: &OwnedWindow, x: i32, _y: i32) {
-    let result = {
-        let mut inner = state.borrow_mut();
-        if !inner.dragging {
-            return;
-        }
-        let percent = popup_layout::percent_from_x(x);
-        if inner.percent == percent {
-            return;
-        }
-        inner.percent = percent;
-        let now = Instant::now();
-        if !is_drag_render_due(inner.last_drag_render, now) {
-            return;
-        }
-        inner.last_drag_render = Some(now);
-        inner.render_current()
-    };
-    finish_render(result, window);
+fn handle_mouse_move(state: &Rc<RefCell<PopupState>>, x: i32, _y: i32) {
+    let mut inner = state.borrow_mut();
+    if inner.drag.is_none() {
+        return;
+    }
+    let percent = popup_layout::percent_from_x(x);
+    if inner.percent == percent {
+        return;
+    }
+    inner.percent = percent;
+    if let Some(drag) = inner.drag.as_mut() {
+        drag.dirty = true;
+    }
 }
 
 fn handle_lbutton_up(state: &Rc<RefCell<PopupState>>, window: &OwnedWindow, x: i32, _y: i32) {
-    let (result, capture, callback, percent) = {
+    let (result, capture, callback, percent, timer_active) = {
         let mut inner = state.borrow_mut();
-        if !inner.dragging {
+        let Some(drag) = inner.drag.take() else {
             return;
-        }
-        inner.dragging = false;
-        inner.last_drag_render = None;
+        };
         let percent = popup_layout::percent_from_x(x);
         inner.percent = percent;
         let result = inner.render_current();
         let capture = inner.capture.take();
         let callback = Rc::clone(&inner.on_change);
-        (result, capture, callback, percent)
+        (result, capture, callback, percent, drag.timer_active)
     };
+    if timer_active {
+        stop_drag_timer(window);
+    }
     drop(capture);
     finish_render(result, window);
     callback(percent);
@@ -519,7 +655,7 @@ mod tests {
     }
 
     #[test]
-    fn bottom_right_position_uses_margin_tokens() {
+    fn bottom_right_position_flushes_to_work_area_corner() {
         let area = w::RECT {
             left: 0,
             top: 0,
@@ -527,21 +663,30 @@ mod tests {
             bottom: 1040,
         };
         let position = bottom_right_position(area);
-        assert_eq!(
-            position.x,
-            1920 - popup_tokens::WIDTH - popup_tokens::MARGIN
-        );
-        assert_eq!(
-            position.y,
-            1040 - popup_tokens::HEIGHT - popup_tokens::MARGIN
-        );
+        assert_eq!(position.x, 1920 - popup_tokens::WIDTH);
+        assert_eq!(position.y, 1040 - popup_tokens::HEIGHT);
     }
 
     #[test]
-    fn drag_render_throttles_to_frame_interval() {
-        let now = Instant::now();
-        assert!(is_drag_render_due(None, now));
-        assert!(!is_drag_render_due(Some(now), now));
-        assert!(is_drag_render_due(Some(now), now + DRAG_RENDER_INTERVAL));
+    fn wheel_steps_accumulate_partial_notches() {
+        let mut remainder = 0;
+        assert_eq!(wheel_steps(&mut remainder, 60), 0);
+        assert_eq!(remainder, 60);
+        assert_eq!(wheel_steps(&mut remainder, 60), 1);
+        assert_eq!(remainder, 0);
+        assert_eq!(wheel_steps(&mut remainder, 240), 2);
+        assert_eq!(wheel_steps(&mut remainder, -120), -1);
+
+        assert_eq!(wheel_steps(&mut remainder, -30), 0);
+        assert_eq!(wheel_steps(&mut remainder, -90), -1);
+        assert_eq!(remainder, 0);
+    }
+
+    #[test]
+    fn scrolled_percent_steps_and_clamps() {
+        assert_eq!(scrolled_percent(50, 1), 55);
+        assert_eq!(scrolled_percent(50, -1), 45);
+        assert_eq!(scrolled_percent(SLIDER_MAX, 1), SLIDER_MAX);
+        assert_eq!(scrolled_percent(SLIDER_MIN, -1), SLIDER_MIN);
     }
 }

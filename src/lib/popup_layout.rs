@@ -106,6 +106,17 @@ pub const fn is_in_slider_hit(x: i32, y: i32) -> bool {
     x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
 }
 
+pub fn is_in_knob(x: i32, y: i32, percent: u8) -> bool {
+    let rect = knob_rect(percent);
+    if x < rect.left || x >= rect.right || y < rect.top || y >= rect.bottom {
+        return false;
+    }
+    let dx = x - (rect.left + rect.width() / 2);
+    let dy = y - (rect.top + rect.height() / 2);
+    let radius = slider::KNOB_SIZE / 2;
+    dx * dx + dy * dy <= radius * radius
+}
+
 pub const fn title_rect() -> Rect {
     Rect {
         left: title::LEFT,
@@ -202,6 +213,25 @@ mod tests {
         assert!(!is_in_slider_hit(hit.right, slider::CENTER_Y));
         assert!(!is_in_slider_hit(slider::TRACK_LEFT, hit.top - 1));
         assert!(!is_in_slider_hit(slider::TRACK_LEFT, hit.bottom));
+    }
+
+    #[test]
+    fn knob_hit_area_follows_knob_circle() {
+        for value in [SLIDER_MIN, 50, SLIDER_MAX] {
+            let knob = knob_rect(value);
+            let center_x = knob.left + knob.width() / 2;
+            let center_y = knob.top + knob.height() / 2;
+
+            assert!(is_in_knob(center_x, center_y, value));
+            assert!(is_in_knob(knob.left, center_y, value));
+            assert!(!is_in_knob(knob.left - 1, center_y, value));
+            assert!(!is_in_knob(knob.left, knob.top, value));
+        }
+        assert!(!is_in_knob(
+            slider::TRACK_LEFT,
+            slider::CENTER_Y,
+            SLIDER_MAX
+        ));
     }
 
     #[test]

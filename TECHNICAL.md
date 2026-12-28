@@ -41,7 +41,9 @@ Intel Luma enumerates PCI devices with `cfgmgr32`:
 - The title uses embedded Geist Medium; the percentage uses embedded Geist Regular. Both are loaded privately with `AddFontMemResourceEx`.
 - Theme mode is read from `AppsUseLightTheme` in the current user registry.
 - Drag rendering is throttled to approximately 60fps; the final percentage is always rendered on release.
-- The popup window class uses the system arrow cursor; outside-click hiding uses a low-level mouse hook plus `WM_ACTIVATE` inactive handling.
+- The popup is positioned flush against the bottom-right corner of the work area, directly above the taskbar.
+- The popup window class uses the system arrow cursor, switching to the hand cursor over the slider knob; outside-click hiding uses a low-level mouse hook plus `WM_ACTIVATE` inactive handling.
+- While the popup is visible, mouse-wheel input controls the slider in 5% steps and is consumed instead of scrolling the window below.
 
 ## TVicPort loader
 
