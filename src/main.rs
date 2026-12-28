@@ -39,8 +39,12 @@ pub mod app;
 
 pub mod lib {
     pub mod app_events;
+    pub mod font;
     pub mod lvx;
     pub mod popup_layout;
+    pub mod raster;
+    pub mod rect;
+    pub mod settings_layout;
 }
 
 pub mod pages;

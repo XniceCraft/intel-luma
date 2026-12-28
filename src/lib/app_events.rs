@@ -1,5 +1,6 @@
 use winsafe::co;
 
+pub const SETTINGS_MENU_ID: u16 = 1001;
 pub const EXIT_MENU_ID: u16 = 1002;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,6 +18,10 @@ pub fn classify_tray_event(lparam: isize) -> Option<TrayAction> {
     } else {
         None
     }
+}
+
+pub fn is_settings_command(wparam: usize) -> bool {
+    low_word(&wparam.to_le_bytes()) == SETTINGS_MENU_ID
 }
 
 pub fn is_exit_command(wparam: usize) -> bool {
@@ -90,6 +95,14 @@ mod tests {
         let lparam = tray_lparam(co::WM::LBUTTONUP, 0x1234);
 
         assert_eq!(classify_tray_event(lparam), Some(TrayAction::TogglePopup));
+    }
+
+    #[test]
+    fn matches_settings_command_in_low_word() {
+        let wparam = usize::try_from((1u32 << 16) | u32::from(SETTINGS_MENU_ID)).unwrap();
+
+        assert!(is_settings_command(wparam));
+        assert!(!is_settings_command(usize::from(SETTINGS_MENU_ID - 1)));
     }
 
     #[test]

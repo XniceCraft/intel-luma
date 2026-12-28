@@ -4,8 +4,14 @@ pub mod theme {
 }
 
 pub mod lib {
+    #[path = "../../src/lib/font.rs"]
+    pub mod font;
     #[path = "../../src/lib/popup_layout.rs"]
     pub mod popup_layout;
+    #[path = "../../src/lib/raster.rs"]
+    pub mod raster;
+    #[path = "../../src/lib/rect.rs"]
+    pub mod rect;
 }
 
 pub mod services {

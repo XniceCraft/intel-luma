@@ -1,24 +1,8 @@
+use crate::lib::rect::Rect;
+
 use crate::theme::tokens::{
     SLIDER_MAX, SLIDER_MIN, percent, popup, slider, sun, title, typography,
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Rect {
-    pub left: i32,
-    pub top: i32,
-    pub right: i32,
-    pub bottom: i32,
-}
-
-impl Rect {
-    pub const fn width(self) -> i32 {
-        self.right - self.left
-    }
-
-    pub const fn height(self) -> i32 {
-        self.bottom - self.top
-    }
-}
 
 const fn square_around(cx: i32, cy: i32, size: i32) -> Rect {
     let half = size / 2;

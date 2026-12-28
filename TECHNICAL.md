@@ -44,6 +44,7 @@ Intel Luma enumerates PCI devices with `cfgmgr32`:
 - The popup is positioned flush against the bottom-right corner of the work area, directly above the taskbar.
 - The popup window class uses the system arrow cursor, switching to the hand cursor over the slider knob; outside-click hiding uses a low-level mouse hook plus `WM_ACTIVATE` inactive handling.
 - While the popup is visible, mouse-wheel input controls the slider in 5% steps and is consumed instead of scrolling the window below.
+- The settings window runs as a native `gui::WindowMain` on its own UI thread, opened from the tray menu. It follows the system light/dark theme and drives the `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry for Start at login.
 
 ## TVicPort loader
 
@@ -70,6 +71,10 @@ src/
   app.rs                 # Tray icon, context menu, power events, message loop
   pages/popup.rs         # Layered popup window, drag, theme, outside-click hide
   pages/popup/render.rs  # 4x GDI shape renderer + text mask compositor
+  pages/settings.rs      # Native WindowMain settings window, input, theme refresh
+  pages/settings/render.rs # Supersampled settings shapes + GDI text
+  lib/settings_layout.rs # Pure settings geometry and hit testing
+  services/startup.rs    # Start-at-login Run registry entry
   services/brightness.rs # Controller, validation, latest-value worker
   services/cfgmgr.rs     # cfgmgr32 PCI enumeration
   services/tvic.rs       # Dynamic TVicPort loader and FFI wrapper

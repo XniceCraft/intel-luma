@@ -158,6 +158,18 @@ pub fn set_cursor(cursor: &w::HCURSOR) {
     let _ = unsafe { set_cursor_raw(cursor.ptr()) };
 }
 
+pub fn focus_window(raw: usize) {
+    if raw == 0 {
+        return;
+    }
+    // SAFETY: raw was stored from a live HWND; IsWindow validates it before use.
+    let hwnd = unsafe { w::HWND::from_ptr(raw as *mut c_void) };
+    if hwnd.IsWindow() {
+        hwnd.ShowWindow(co::SW::RESTORE);
+        hwnd.SetForegroundWindow();
+    }
+}
+
 pub fn work_area() -> Result<w::RECT, Win32Error> {
     let mut rect = w::RECT::default();
     // SAFETY: SPI_GETWORKAREA writes a RECT to the provided pointer.

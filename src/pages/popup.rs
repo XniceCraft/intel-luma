@@ -10,14 +10,15 @@ use self::render::{PopupRenderer, RenderError};
 use crate::{
     lib::popup_layout,
     services::win32::{self, MouseHook, MouseHookEvent, OwnedWindow, WindowSubclass},
-    theme::tokens::{SLIDER_MAX, SLIDER_MIN, ThemeMode, popup as popup_tokens},
+    theme::{
+        mode,
+        tokens::{SLIDER_MAX, SLIDER_MIN, popup as popup_tokens},
+    },
 };
 
 #[path = "popup/render.rs"]
 pub mod render;
 
-const THEME_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
-const THEME_VALUE: &str = "AppsUseLightTheme";
 const DRAG_TIMER_ID: usize = 1;
 const DRAG_RENDER_MS: u32 = 16;
 const MOUSE_WHEEL_DELTA: i32 = 120;
@@ -113,7 +114,7 @@ pub struct Popup {
 impl Popup {
     pub fn new(initial_percent: u8, on_change: impl Fn(u8) + 'static) -> Result<Self, PopupError> {
         let percent = clamp_percent(initial_percent);
-        let mode = detect_theme_mode();
+        let mode = mode::detect_theme_mode();
         let position = window_position()?;
         let window = OwnedWindow::new(
             co::WS_EX::TOPMOST | co::WS_EX::LAYERED | co::WS_EX::TOOLWINDOW,
@@ -212,32 +213,6 @@ impl Popup {
 
 fn clamp_percent(percent: u8) -> u8 {
     percent.clamp(SLIDER_MIN, SLIDER_MAX)
-}
-
-fn theme_mode_from_dword(value: u32) -> ThemeMode {
-    if value == 0 {
-        ThemeMode::Dark
-    } else {
-        ThemeMode::Light
-    }
-}
-
-fn detect_theme_mode() -> ThemeMode {
-    match w::HKEY::CURRENT_USER.RegGetValue(
-        Some(THEME_KEY),
-        Some(THEME_VALUE),
-        co::RRF::RT_REG_DWORD,
-    ) {
-        Ok(w::RegistryValue::Dword(value)) => theme_mode_from_dword(value),
-        Ok(other) => {
-            tracing::debug!(?other, "unexpected theme registry value type");
-            ThemeMode::Light
-        }
-        Err(error) => {
-            tracing::debug!(%error, "failed to read theme registry value");
-            ThemeMode::Light
-        }
-    }
 }
 
 fn window_position() -> Result<w::POINT, PopupError> {
@@ -631,12 +606,6 @@ mod tests {
         assert_eq!(clamp_percent(0), SLIDER_MIN);
         assert_eq!(clamp_percent(50), 50);
         assert_eq!(clamp_percent(255), SLIDER_MAX);
-    }
-
-    #[test]
-    fn theme_mode_maps_registry_dword() {
-        assert_eq!(theme_mode_from_dword(1), ThemeMode::Light);
-        assert_eq!(theme_mode_from_dword(0), ThemeMode::Dark);
     }
 
     #[test]

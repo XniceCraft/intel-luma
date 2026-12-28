@@ -1,11 +1,14 @@
 use std::rc::Rc;
 
 use thiserror::Error;
-use winsafe::{self as w, co};
+use winsafe::{self as w, co, gui};
 
 use crate::{
     lib::app_events::{self, TrayAction},
-    pages::popup::{Popup, PopupError},
+    pages::{
+        popup::{Popup, PopupError},
+        settings::SettingsLauncher,
+    },
     services::{
         brightness::{BrightnessController, BrightnessError, BrightnessWorker},
         win32::{self, ConsoleDisplayNotification, OwnedWindow, PrivateFonts, WindowSubclass},
@@ -15,6 +18,7 @@ use crate::{
 const APP_TITLE: &str = "Intel GPU Brightness Control";
 const APP_ICON_ID: u16 = 100;
 const TRAY_ICON_ID: u32 = 1;
+const SETTINGS_MENU_TEXT: &str = "Settings";
 const EXIT_MENU_TEXT: &str = "Exit";
 
 #[derive(Debug, Error)]
@@ -72,6 +76,7 @@ struct App {
     subclass: WindowSubclass,
     power: ConsoleDisplayNotification,
     popup: Rc<Popup>,
+    settings: SettingsLauncher,
     fonts: PrivateFonts,
     worker: Rc<BrightnessWorker>,
     host: OwnedWindow,
@@ -108,6 +113,8 @@ impl App {
         let subclass_worker = Rc::clone(&worker);
         let subclass_popup = Rc::clone(&popup);
         let subclass_host = host.clone();
+        let settings = SettingsLauncher::default();
+        let subclass_settings = settings.clone();
         let subclass = WindowSubclass::new(host.hwnd(), move |msg, wparam, lparam| {
             handle_host_message(
                 msg,
@@ -116,6 +123,7 @@ impl App {
                 &subclass_host,
                 &subclass_popup,
                 &subclass_worker,
+                &subclass_settings,
             )
         })
         .map_err(|source| AppError::Subclass { source })?;
@@ -125,6 +133,7 @@ impl App {
             subclass,
             power,
             popup,
+            settings,
             fonts,
             worker,
             host,
@@ -159,6 +168,7 @@ impl Drop for TrayIcon {
 }
 
 pub fn run() -> Result<(), AppError> {
+    let _ = gui::dpi(0, 0);
     let _app = App::new()?;
     run_message_loop()
 }
@@ -184,6 +194,7 @@ fn handle_host_message(
     host: &OwnedWindow,
     popup: &Popup,
     worker: &BrightnessWorker,
+    settings: &SettingsLauncher,
 ) -> Option<isize> {
     match msg {
         co::WM::USER => {
@@ -195,6 +206,10 @@ fn handle_host_message(
             Some(0)
         }
         co::WM::COMMAND => {
+            if app_events::is_settings_command(wparam) {
+                settings.open();
+                return Some(0);
+            }
             if !app_events::is_exit_command(wparam) {
                 return None;
             }
@@ -236,10 +251,16 @@ fn show_context_menu(host: &OwnedWindow) {
 }
 
 fn display_context_menu(menu: &w::HMENU, host: &OwnedWindow) -> Result<(), co::ERROR> {
-    menu.append_item(&[w::MenuItem::Entry {
-        cmd_id: app_events::EXIT_MENU_ID,
-        text: EXIT_MENU_TEXT,
-    }])?;
+    menu.append_item(&[
+        w::MenuItem::Entry {
+            cmd_id: app_events::SETTINGS_MENU_ID,
+            text: SETTINGS_MENU_TEXT,
+        },
+        w::MenuItem::Entry {
+            cmd_id: app_events::EXIT_MENU_ID,
+            text: EXIT_MENU_TEXT,
+        },
+    ])?;
     let position = w::GetCursorPos()?;
     host.hwnd().SetForegroundWindow();
     let _ = menu.TrackPopupMenu(
